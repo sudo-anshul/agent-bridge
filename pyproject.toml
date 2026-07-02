@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "A local-first shared mailbox and claim protocol for multiple coding agents."
 readme = "README.md"
 requires-python = ">=3.11"
+license = { text = "MIT" }
 authors = [
   { name = "Anshul" }
 ]
@@ -16,6 +17,7 @@ classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",
   "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
@@ -27,6 +29,7 @@ classifiers = [
   "Topic :: Utilities",
 ]
 dependencies = []
+license-files = ["LICENSE"]
 
 [project.scripts]
 agent-bridge = "agent_bridge.cli:main_entry"

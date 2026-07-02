@@ -37,7 +37,11 @@ def print_message(record: dict[str, object]) -> None:
 
 def read_body(args: argparse.Namespace) -> str:
     if args.body_file:
-        return Path(args.body_file).expanduser().read_text(encoding="utf-8").rstrip()
+        path = Path(args.body_file).expanduser()
+        try:
+            return path.read_text(encoding="utf-8").rstrip()
+        except OSError as exc:
+            raise BridgeError(f"Could not read body file '{path}': {exc.strerror or exc}") from exc
     if args.body == "-":
         return sys.stdin.read().rstrip()
     if args.body:

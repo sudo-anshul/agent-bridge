@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
+import os
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -11,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from agent_bridge.bridge import BridgePaths, create_claim, list_claims  # noqa: E402
 from agent_bridge.cli import main  # noqa: E402
 
 
@@ -143,6 +148,26 @@ class CLITestCase(unittest.TestCase):
         self.assertEqual(exit_code, 0, stderr)
         self.assertIn("read", stdout)
 
+    def test_send_with_missing_body_file_returns_cli_error(self) -> None:
+        self.initialize()
+        missing_path = self.project_root / "missing-body.txt"
+        exit_code, stdout, stderr = self.run_cli(
+            "send",
+            "--root",
+            str(self.project_root),
+            "--from",
+            "codex",
+            "--to",
+            "claude",
+            "--subject",
+            "Need review",
+            "--body-file",
+            str(missing_path),
+        )
+        self.assertEqual(exit_code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("Could not read body file", stderr)
+
     def test_status_set_and_show(self) -> None:
         self.initialize()
         exit_code, stdout, stderr = self.run_cli(
@@ -226,6 +251,159 @@ class CLITestCase(unittest.TestCase):
         )
         self.assertEqual(exit_code, 0, stderr)
         self.assertIn("released", stdout)
+
+    def test_claim_is_race_safe_for_same_scope(self) -> None:
+        self.initialize()
+        paths = BridgePaths(self.project_root)
+        scope = "src/auth/*"
+        barrier = threading.Barrier(2)
+        results: list[str] = []
+        errors: list[str] = []
+
+        def worker(agent_name: str) -> None:
+            try:
+                barrier.wait()
+                claim_id = create_claim(paths, agent_name, scope, note=f"Claimed by {agent_name}")
+                results.append(claim_id)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(str(exc))
+
+        threads = [
+            threading.Thread(target=worker, args=("codex",)),
+            threading.Thread(target=worker, args=("claude",)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("already claimed", errors[0])
+
+        claims = [claim for claim in list_claims(paths) if claim["scope"] == scope]
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]["status"], "active")
+
+        lock_files = list((self.project_root / ".agent-bridge" / "claims").glob("*.lock"))
+        self.assertEqual(len(lock_files), 1)
+
+        claim_id = claims[0]["id"]
+        exit_code, _, stderr = self.run_cli("release", "--root", str(self.project_root), claim_id)
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(list((self.project_root / ".agent-bridge" / "claims").glob("*.lock")), [])
+
+    def test_generated_bridge_readme_mentions_root_usage(self) -> None:
+        self.initialize()
+        readme_text = (self.project_root / ".agent-bridge" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("--root /path/to/project", readme_text)
+        self.assertIn("auto-discover `.agent-bridge`", readme_text)
+
+    def test_claim_records_do_not_include_lock_files(self) -> None:
+        self.initialize()
+        exit_code, stdout, stderr = self.run_cli(
+            "claim",
+            "--root",
+            str(self.project_root),
+            "--agent",
+            "codex",
+            "--scope",
+            "src/auth/*",
+            "--note",
+            "Updating login flow",
+        )
+        self.assertEqual(exit_code, 0, stderr)
+        claim_id = stdout.strip()
+
+        claim_files = sorted((self.project_root / ".agent-bridge" / "claims").glob("*.json"))
+        self.assertEqual(len(claim_files), 1)
+        claim_record = json.loads(claim_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(claim_record["id"], claim_id)
+        self.assertEqual(claim_record["scope"], "src/auth/*")
+
+        lock_files = list((self.project_root / ".agent-bridge" / "claims").glob("*.lock"))
+        self.assertEqual(len(lock_files), 1)
+        lock_path = lock_files[0]
+        self.assertTrue(lock_path.name.endswith(".lock"))
+
+        exit_code, _, stderr = self.run_cli("release", "--root", str(self.project_root), claim_id)
+        self.assertEqual(exit_code, 0, stderr)
+
+        released_record = json.loads(claim_files[0].read_text(encoding="utf-8"))
+        self.assertEqual(released_record["status"], "released")
+        self.assertIsNotNone(released_record["released_at"])
+        self.assertFalse(os.path.exists(lock_path))
+        self.assertEqual(list((self.project_root / ".agent-bridge" / "claims").glob("*.lock")), [])
+
+    def test_distinct_scopes_do_not_collide_on_lock_name(self) -> None:
+        self.initialize()
+        first_scope = "src/auth/*"
+        second_scope = "src:auth/*"
+
+        first_exit_code, first_stdout, first_stderr = self.run_cli(
+            "claim",
+            "--root",
+            str(self.project_root),
+            "--agent",
+            "codex",
+            "--scope",
+            first_scope,
+            "--note",
+            "First scope",
+        )
+        self.assertEqual(first_exit_code, 0, first_stderr)
+
+        second_exit_code, second_stdout, second_stderr = self.run_cli(
+            "claim",
+            "--root",
+            str(self.project_root),
+            "--agent",
+            "claude",
+            "--scope",
+            second_scope,
+            "--note",
+            "Second distinct scope",
+        )
+        self.assertEqual(second_exit_code, 0, second_stderr)
+        self.assertNotEqual(first_stdout.strip(), second_stdout.strip())
+
+        claims = list_claims(BridgePaths(self.project_root))
+        scopes = sorted(claim["scope"] for claim in claims)
+        self.assertEqual(scopes, sorted([first_scope, second_scope]))
+
+    def test_generated_gitignore_ignores_lock_files(self) -> None:
+        self.initialize()
+        gitignore_text = (self.project_root / ".agent-bridge" / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("claims/*.lock", gitignore_text)
+
+        exit_code, stdout, stderr = self.run_cli(
+            "claim",
+            "--root",
+            str(self.project_root),
+            "--agent",
+            "codex",
+            "--scope",
+            "src/auth/*",
+            "--note",
+            "Updating login flow",
+        )
+        self.assertEqual(exit_code, 0, stderr)
+        claim_id = stdout.strip()
+
+        subprocess.run(["git", "init", "-q"], cwd=self.project_root, check=True)
+        git_status = subprocess.run(
+            ["git", "status", "--short", "--ignored", ".agent-bridge"],
+            cwd=self.project_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.assertIn("!! .agent-bridge/claims/", git_status)
+        self.assertNotIn("?? .agent-bridge/claims/", git_status)
+
+        exit_code, _, stderr = self.run_cli("release", "--root", str(self.project_root), claim_id)
+        self.assertEqual(exit_code, 0, stderr)
+        self.assertEqual(list((self.project_root / ".agent-bridge" / "claims").glob("*.lock")), [])
 
 
 if __name__ == "__main__":

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
+import os
 import secrets
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,7 @@ DEFAULT_AGENTS = ["codex", "claude", "gemini", "cline", "opencode", "openclaw"]
 BRIDGE_GITIGNORE = """messages/*.json
 status/*.json
 claims/*.json
+claims/*.lock
 """
 
 BRIDGE_README = """# Project bridge
@@ -30,6 +34,7 @@ Ignored runtime records:
 - `messages/*.json`
 - `status/*.json`
 - `claims/*.json`
+- `claims/*.lock`
 
 Recommended workflow:
 1. Give each agent its prompt file from `prompts/`.
@@ -38,6 +43,10 @@ Recommended workflow:
 4. Create a claim before editing a scope.
 5. Acknowledge messages after reading them.
 6. Release claims when done.
+
+Command examples:
+- From inside the project tree, `agent-bridge` can auto-discover `.agent-bridge`.
+- From anywhere else, pass `--root /path/to/project` to every command.
 """
 
 PROMPT_TEMPLATE = """You are {agent_name}, one of several coding agents working in the same project.
@@ -105,6 +114,11 @@ def prompt_filename(agent_name: str) -> str:
 
 def status_filename(agent_name: str) -> str:
     return f"{normalize_agent_name(agent_name)}.json"
+
+
+def scope_claim_filename(scope: str) -> str:
+    digest = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:16]
+    return f"{slugify(scope)[:48]}-{digest}.lock"
 
 
 def build_record_id(*parts: str) -> str:
@@ -365,24 +379,37 @@ def list_statuses(paths: BridgePaths) -> list[dict[str, Any]]:
 
 def create_claim(paths: BridgePaths, agent_name: str, scope: str, note: str = "") -> str:
     normalized_agent = normalize_agent_name(agent_name)
-    for claim in list_claims(paths, include_released=False):
-        if claim["scope"] == scope:
-            raise BridgeError(
-                f"Scope '{scope}' is already claimed by {claim['agent']} ({claim['id']})."
-            )
-    record_id = build_record_id(agent_name, scope)
-    record = {
-        "id": record_id,
-        "kind": "claim",
-        "agent": normalized_agent,
-        "scope": scope,
-        "note": note,
-        "created_at": iso_now(),
-        "status": "active",
-        "released_at": None,
-    }
-    write_json_new(paths.claims_dir / f"{record_id}.json", record)
-    return record_id
+    lock_path = paths.claims_dir / scope_claim_filename(scope)
+
+    try:
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        for claim in list_claims(paths, include_released=False):
+            if claim["scope"] == scope:
+                raise BridgeError(
+                    f"Scope '{scope}' is already claimed by {claim['agent']} ({claim['id']})."
+                )
+        raise BridgeError(f"Scope '{scope}' is already claimed.")
+
+    try:
+        os.close(lock_fd)
+        record_id = build_record_id(agent_name, scope)
+        record = {
+            "id": record_id,
+            "kind": "claim",
+            "agent": normalized_agent,
+            "scope": scope,
+            "note": note,
+            "created_at": iso_now(),
+            "status": "active",
+            "released_at": None,
+        }
+        write_json_new(paths.claims_dir / f"{record_id}.json", record)
+        return record_id
+    except Exception:
+        with suppress(FileNotFoundError):
+            lock_path.unlink()
+        raise
 
 
 def list_claims(paths: BridgePaths, include_released: bool = False) -> list[dict[str, Any]]:
@@ -401,4 +428,7 @@ def release_claim(paths: BridgePaths, claim_id: str) -> dict[str, Any]:
     record["status"] = "released"
     record["released_at"] = iso_now()
     write_json(path, record)
+    lock_path = paths.claims_dir / scope_claim_filename(record["scope"])
+    with suppress(FileNotFoundError):
+        lock_path.unlink()
     return record

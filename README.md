@@ -169,4 +169,4 @@ Compatibility guidance:
 
 ## Publishing notes
 
-This repo intentionally does not ship a license yet. Choose a license before making a public release.
+This repo is licensed under the [MIT License](LICENSE).
